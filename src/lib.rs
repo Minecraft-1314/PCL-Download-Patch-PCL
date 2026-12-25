@@ -45,6 +45,13 @@ pub const LANG_FILE_NAME: &str = "PCLPatch.lang";
 
 pub mod meta;
 pub mod patcher;
+pub mod pe;
+pub mod record;
+
+pub use record::{
+    backup_version_change, clear_record, now_unix_secs, read_record, record_path, record_status,
+    sha256_hex, write_record, PatchRecord,
+};
 
 fn analyze(data: &[u8]) -> Result<(meta::CliImage, patcher::ScanResult), String> {
     let img = meta::CliImage::parse(data.to_vec())?;
@@ -214,6 +221,10 @@ pub struct Messages {
     pub err_not_pcl: &'static str,
     pub err_damaged: &'static str,
     pub hint_pcl_mismatch: &'static str,
+    pub update_hint: &'static str,
+    pub update_repatch: &'static str,
+    pub update_hint_backup: &'static str,
+    pub record_fail: &'static str,
 }
 
 pub const ZH: Messages = Messages {
@@ -271,6 +282,10 @@ pub const ZH: Messages = Messages {
     err_not_pcl: "该文件不是 PCL2 主程序，已取消操作",
     err_damaged: "特征块状态异常（既非原版也非补丁形态），已拒绝修改；请用 .bak 备份还原或重新获取文件",
     hint_pcl_mismatch: "提示: 这是 PCL2，但未找到适配的特征块（版本可能过新或过旧），未做任何修改",
+    update_hint: "[提示] 检测到 PCL 已更新或文件已变化（与上次打补丁时不同），请重新运行 patch",
+    update_repatch: "[提示] 检测到 PCL 已更新或文件已变化，正在重新打补丁...",
+    update_hint_backup: "[提示] 当前文件版本 {} 与备份版本 {} 不同，PCL 可能已更新，请重新运行 patch",
+    record_fail: "保存补丁记录失败: {}（不影响补丁生效）",
 };
 
 pub const EN: Messages = Messages {
@@ -328,6 +343,10 @@ pub const EN: Messages = Messages {
     err_not_pcl: "This file is not a PCL2 executable; operation cancelled",
     err_damaged: "The signature block is in an unexpected state (neither original nor patched); refusing to modify. Restore from the .bak backup or re-obtain the file",
     hint_pcl_mismatch: "Tip: this is PCL2, but no compatible signature block was found (version may be too new or too old); nothing was modified",
+    update_hint: "[Note] PCL appears updated or changed since the last patch; run patch again",
+    update_repatch: "[Note] PCL appears updated or changed; re-applying patch...",
+    update_hint_backup: "[Note] File version {} differs from backup version {}; PCL may have updated - run patch again",
+    record_fail: "Failed to save patch record: {} (patch is still applied)",
 };
 
 pub fn messages(lang: Lang) -> &'static Messages {
@@ -434,7 +453,8 @@ pub struct Identification {
     pub score: u32,
     pub is_pcl: bool,
     pub reasons: Vec<&'static str>,
-    pub version: Option<&'static str>,
+    /// 兼容模式标签，附带 PE 文件版本（若能解析）。
+    pub version: Option<String>,
 }
 
 pub const PCL_IDENTIFY_THRESHOLD: u32 = 50;
@@ -488,10 +508,18 @@ pub fn identify(data: &[u8]) -> Identification {
             });
             if !hit {
                 None
-            } else if s.v1_set {
-                Some("2.99.0.1+")
             } else {
-                Some("2.99.0.0+")
+                let mode = if s.gate_mode {
+                    "2.99.1.0+"
+                } else if s.v1_set {
+                    "2.99.0.1+"
+                } else {
+                    "2.99.0.0+"
+                };
+                Some(match pe::version_string(data) {
+                    Some(v) => format!("{} (file {})", mode, v),
+                    None => mode.to_string(),
+                })
             }
         }),
     }
@@ -499,27 +527,69 @@ pub fn identify(data: &[u8]) -> Identification {
 
 pub fn apply_patch(data: &mut Vec<u8>) -> Result<(), PatchError> {
     let (mut img, s) = analyze(data).map_err(|_| PatchError::PatternNotFound)?;
-    if s.points.iter().any(|p| p.state == patcher::PointState::Changed) {
+    let cleanup = patcher::needs_cleanup(&s);
+    if s.points.iter().any(|p| p.state == patcher::PointState::Changed) && !s.gate_mode {
         return Err(PatchError::PatternDamaged);
     }
-    if patcher::state_of(&s) == PatchState::Patched {
+    if patcher::state_of(&s) == PatchState::Patched && !cleanup {
         return Err(PatchError::AlreadyPatched);
     }
-    if !s.points.iter().any(|p| p.state == patcher::PointState::Pending) {
+    if !cleanup
+        && !s
+            .points
+            .iter()
+            .any(|p| p.state == patcher::PointState::Pending)
+    {
         return Err(PatchError::AlreadyPatched);
     }
     patcher::apply(&mut img, &s).map_err(PatchError::Structural)?;
     *data = img.data;
     let (_, s2) = analyze(data).map_err(|_| PatchError::VerifyFailed)?;
-    if s2.points.iter().any(|p| p.state == patcher::PointState::Pending) {
+    let still_pending = s2.points.iter().any(|p| {
+        p.state == patcher::PointState::Pending
+            && !(s2.gate_mode && p.name == "LoaderInit")
+    });
+    if still_pending
+        || patcher::needs_cleanup(&s2)
+        || patcher::state_of(&s2) != PatchState::Patched
+    {
         return Err(PatchError::VerifyFailed);
     }
     Ok(())
 }
 
+/// 是否属于 2.99.2.0+ 门控模式。
+pub fn is_gate_mode(data: &[u8]) -> bool {
+    analyze(data).map(|(_, s)| s.gate_mode).unwrap_or(false)
+}
+
+/// 已打补丁但仍有旧补丁痕迹需要清理。
+pub fn needs_repair(data: &[u8]) -> bool {
+    analyze(data).map(|(_, s)| patcher::needs_cleanup(&s)).unwrap_or(false)
+}
+
 pub fn restore(data: &mut Vec<u8>) -> Result<(), PatchError> {
+    restore_with_backup(data, None)
+}
+
+/// 备份是否可以直接用于整体还原：必须是原版状态（Restricted）的 PCL，
+/// 且与当前目标 PE 文件版本一致（版本号不可解析时要求文件长度相同）。
+fn backup_usable_for_restore(data: &[u8], backup: &[u8]) -> bool {
+    if !identify(backup).is_pcl || state_of(backup) != PatchState::Restricted {
+        return false;
+    }
+    match (pe::file_version(data), pe::file_version(backup)) {
+        (Some(a), Some(b)) => a == b,
+        _ => data.len() == backup.len(),
+    }
+}
+
+/// 带可选 .bak 备份字节的还原。
+/// 若备份是同一版本的原版文件，直接整体回写（可无损撤销 ilpatch 对方法/元数据的改动）；
+/// 否则退回按模式逐点还原（门控方法可参考备份中的原字节）。
+pub fn restore_with_backup(data: &mut Vec<u8>, backup: Option<&[u8]>) -> Result<(), PatchError> {
     let (mut img, s) = analyze(data).map_err(|_| PatchError::PatternNotFound)?;
-    if s.points.iter().any(|p| p.state == patcher::PointState::Changed) {
+    if s.points.iter().any(|p| p.state == patcher::PointState::Changed) && !s.gate_mode {
         return Err(PatchError::PatternDamaged);
     }
     if patcher::state_of(&s) == PatchState::Restricted {
@@ -528,7 +598,15 @@ pub fn restore(data: &mut Vec<u8>) -> Result<(), PatchError> {
     if !s.points.iter().any(|p| p.state.is_done()) {
         return Err(PatchError::AlreadyOriginal);
     }
-    patcher::restore(&mut img, &s).map_err(PatchError::Structural)?;
+    if let Some(b) = backup {
+        if backup_usable_for_restore(data, b) {
+            *data = b.to_vec();
+            return Ok(());
+        }
+    }
+    let backup_img = backup.and_then(|b| meta::CliImage::parse(b.to_vec()).ok());
+    patcher::restore_with_backup(&mut img, &s, backup_img.as_ref())
+        .map_err(PatchError::Structural)?;
     *data = img.data;
     let (_, s2) = analyze(data).map_err(|_| PatchError::VerifyFailed)?;
     if s2.points.iter().any(|p| p.state.is_done()) {
@@ -550,6 +628,13 @@ pub fn ensure_backup(exe: &Path) -> Result<Option<PathBuf>, PatchError> {
     }
     fs::copy(exe, &bak)?;
     Ok(Some(bak))
+}
+
+/// 用给定（原版）字节刷新备份文件；用于目标处于原版状态时保证备份与当前版本一致。
+pub fn write_backup(exe: &Path, data: &[u8]) -> Result<PathBuf, PatchError> {
+    let bak = backup_path(exe);
+    fs::write(&bak, data)?;
+    Ok(bak)
 }
 
 pub fn write_atomic(target: &Path, data: &[u8]) -> Result<(), std::io::Error> {

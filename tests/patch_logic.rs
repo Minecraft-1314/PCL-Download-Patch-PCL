@@ -1,4 +1,6 @@
-use pcl_download_patch::{apply_patch, locate, restore, state_of, PatchState, NEW, ORIG};
+use pcl_download_patch::{
+    apply_patch, locate, restore, restore_with_backup, state_of, PatchState, NEW, ORIG,
+};
 
 /// 真实文件集成测试：设置 PCL_TEST_V0 / PCL_TEST_V1 指向对应原版 exe 时启用
 fn v0_path() -> Option<String> {
@@ -6,6 +8,22 @@ fn v0_path() -> Option<String> {
 }
 fn v1_path() -> Option<String> {
     std::env::var("PCL_TEST_V1").ok().filter(|s| !s.is_empty())
+}
+fn v2_path() -> Option<String> {
+    std::env::var("PCL_TEST_V2").ok().filter(|s| !s.is_empty())
+}
+fn v2_old_path() -> Option<String> {
+    std::env::var("PCL_TEST_V2_OLD").ok().filter(|s| !s.is_empty())
+}
+/// 2.99.1.0（首个门控版本）。
+fn v3_path() -> Option<String> {
+    std::env::var("PCL_TEST_V3").ok().filter(|s| !s.is_empty())
+}
+/// 经 ilpatch 恢复整合包安装后的 2.99.0.0（文件布局已改变）。
+fn v0_ilpatched_path() -> Option<String> {
+    std::env::var("PCL_TEST_V0_ILPATCHED")
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 #[test]
@@ -107,9 +125,51 @@ fn v1_partial_then_complete() {
     assert_eq!(data, original);
 }
 
+/// 2.99.2.0+ 门控模式：原版 → 补丁 → 还原，逐字节无损。
 #[test]
-fn v0_roundtrip_is_lossless() {
-    let path = match v0_path() {
+fn v2_gate_roundtrip_is_lossless() {
+    let path = match v2_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let original = std::fs::read(&path).expect("read v2");
+    let mut data = original.clone();
+    assert_eq!(state_of(&data), PatchState::Restricted);
+    assert!(pcl_download_patch::is_gate_mode(&data));
+    apply_patch(&mut data).expect("apply v2");
+    assert_eq!(state_of(&data), PatchState::Patched);
+    assert_eq!(data.len(), original.len());
+    assert!(!pcl_download_patch::needs_repair(&data));
+    // 再补一次应报已打补丁
+    assert!(matches!(apply_patch(&mut data), Err(_)));
+    restore(&mut data).expect("restore v2");
+    assert_eq!(state_of(&data), PatchState::Restricted);
+    assert_eq!(data, original, "v2 restore 应与原版逐字节一致");
+}
+
+/// 旧工具在 2.99.2.0 上留下痕迹（LoaderInit 跳转块 / 误改整合包按钮）时，新工具应能修复。
+#[test]
+fn v2_repairs_old_patch_then_restores() {
+    let path = match v2_old_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let mut data = std::fs::read(&path).expect("read old");
+    let old = data.clone();
+    assert_eq!(state_of(&data), PatchState::Partial);
+    assert!(pcl_download_patch::needs_repair(&data));
+    apply_patch(&mut data).expect("repair");
+    assert_eq!(state_of(&data), PatchState::Patched);
+    assert!(!pcl_download_patch::needs_repair(&data));
+    // 再次补丁为幂等跳过
+    assert!(matches!(apply_patch(&mut data), Err(_)));
+    restore(&mut data).expect("restore repaired");
+    assert_eq!(state_of(&data), PatchState::Restricted);
+    assert_ne!(data, old, "修复后应不同于旧补丁文件");
+}
+
+#[test]
+fn v0_roundtrip_is_lossless() {    let path = match v0_path() {
         Some(p) => p,
         None => return,
     };
@@ -120,6 +180,65 @@ fn v0_roundtrip_is_lossless() {
     assert_eq!(state_of(&data), PatchState::Patched);
     restore(&mut data).expect("restore");
     assert_eq!(data, original, "0.0 往返应无损");
+}
+
+/// 首个门控版本 2.99.1.0：原版 → 补丁 → 还原逐字节无损。
+#[test]
+fn v3_gate_roundtrip_is_lossless() {
+    let path = match v3_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let original = std::fs::read(&path).expect("read v3");
+    let mut data = original.clone();
+    assert_eq!(state_of(&data), PatchState::Restricted);
+    assert!(pcl_download_patch::is_gate_mode(&data));
+    apply_patch(&mut data).expect("apply v3");
+    assert_eq!(state_of(&data), PatchState::Patched);
+    assert_eq!(data.len(), original.len());
+    restore(&mut data).expect("restore v3");
+    assert_eq!(state_of(&data), PatchState::Restricted);
+    assert_eq!(data, original, "v3 restore 应与原版逐字节一致");
+}
+
+/// ilpatch 改变了文件布局（无法逐点还原）时，有 .bak 应能整体回写原版。
+#[test]
+fn v0_restore_with_backup_undoes_ilpatch() {
+    let path = match v0_ilpatched_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let bak = match v0_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let original = std::fs::read(&bak).expect("read v0 backup");
+    let mut data = std::fs::read(&path).expect("read v0 ilpatched");
+    assert_ne!(data, original, "样本应是 ilpatch 后的文件");
+    assert_eq!(state_of(&data), PatchState::Patched);
+    restore_with_backup(&mut data, Some(&original)).expect("restore with backup");
+    assert_eq!(state_of(&data), PatchState::Restricted);
+    assert_eq!(data, original, "应整体还原为原版备份");
+}
+
+/// 备份与目标版本不一致时不可整体回写（防止把别的版本覆盖回来）。
+#[test]
+fn restore_ignores_backup_of_other_version() {
+    let path = match v0_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let other = match v1_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let original = std::fs::read(&path).expect("read v0");
+    let other_bytes = std::fs::read(&other).expect("read v1");
+    let mut data = original.clone();
+    apply_patch(&mut data).expect("apply v0");
+    // 2.99.0.0 与 2.99.0.1 版本号不同，其它版本备份应被忽略，走逐点还原
+    restore_with_backup(&mut data, Some(&other_bytes)).expect("restore v0");
+    assert_eq!(data, original, "应忽略不同版本备份并逐点还原");
 }
 
 #[test]

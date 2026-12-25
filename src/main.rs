@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use pcl_download_patch::{
-    apply_patch, backup_path, ensure_backup, identify, load_lang, load_recent, messages,
-    restore, save_lang, save_recent, state_of, state_message, system_lang, write_atomic,
-    Identification, Lang, Messages, PatchState,
+    apply_patch, backup_path, backup_version_change, clear_record, ensure_backup, identify,
+    is_gate_mode, load_lang, load_recent, messages, needs_repair, now_unix_secs, pe, record_status,
+    restore_with_backup, save_lang, save_recent, sha256_hex, state_of, state_message, system_lang,
+    write_atomic, write_backup, write_record, Identification, Lang, Messages, PatchRecord,
+    PatchState,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,7 +34,8 @@ PCL Download Patch - 恢复 PCL2 被移除的「下载原版游戏」功能
   - 把 PCL 主程序拖到 PCLPatch.exe 上，同样会打开菜单并自动选中该文件
   - 识别 PCL2 基于内容特征（.NET 元数据、专有常量、补丁特征块），不依赖文件名
   - 省略路径时自动在当前目录按内容识别 PCL 主程序
-  - 首次修改前自动生成 <原文件名>.bak 备份，已存在时不覆盖
+  - 修改前自动生成 <原文件名>.bak 备份；目标为原版状态时会刷新为当前版本的原版备份
+  - 打补丁后会生成 <原文件名>.patch.json 补丁记录；PCL 更新后 status/patch 会提示重新打补丁
   - 语言: --lang zh 或 --lang en（省略时使用已保存语言或系统语言）
   - 请在 PCL 完全退出后执行
   - 退出码: 0 成功, 1 失败
@@ -52,7 +55,8 @@ Notes:
   - Dropping a PCL executable onto PCLPatch.exe also opens the menu with that file selected
   - PCL2 is identified by content features (.NET metadata, proprietary constants, signature blocks), not by file name
   - With no path given, the PCL executable is found in the current directory by content
-  - A <file>.bak backup is created before the first modification and never overwritten
+  - A <file>.bak backup is created before modification; it is refreshed to the current version when the target is original
+  - A <file>.patch.json patch record is written; after PCL updates, status/patch prompts you to re-apply
   - Language: --lang zh or --lang en (falls back to the saved or system language)
   - Close PCL before running
   - Exit codes: 0 success, 1 failure
@@ -393,6 +397,43 @@ fn resolve_target(arg: Option<&String>, m: &Messages, silent: bool) -> Option<Pa
     best.map(|(path, _)| path)
 }
 
+/// 检测“上次打补丁后文件发生变化”（官方更新/被替换）。
+/// 有补丁记录时按 SHA-256 判断；没有记录时退回比较 .bak 与当前文件的 PE 版本。
+fn update_notice(target: &Path, data: &[u8], m: &Messages) -> Option<String> {
+    match record_status(target, data) {
+        Some((_, true)) => None,
+        Some((_, false)) => Some(m.update_hint.to_string()),
+        None => backup_version_change(target, data).map(|(old, cur)| {
+            m.update_hint_backup
+                .replacen("{}", &cur, 1)
+                .replacen("{}", &old, 1)
+        }),
+    }
+}
+
+/// 打补丁（含跳过路径与 ilpatch 之后）记录最终文件的哈希，用于下次检测更新。
+fn persist_patch_record(target: &Path, m: &Messages) {
+    let data = match fs::read(target) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let original_sha256 = fs::read(backup_path(target))
+        .ok()
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
+    let record = PatchRecord {
+        tool_version: VERSION.to_string(),
+        mode: if is_gate_mode(&data) { "gate" } else { "legacy" }.to_string(),
+        file_version: pe::version_string(&data).unwrap_or_default(),
+        original_sha256,
+        patched_sha256: sha256_hex(&data),
+        patched_at: now_unix_secs(),
+    };
+    if let Err(e) = write_record(target, &record) {
+        println!("{}", m.record_fail.replace("{}", &e.to_string()));
+    }
+}
+
 fn execute_status(target: &Path, lang: Lang) -> i32 {
     let m = messages(lang);
     let data = match fs::read(target) {
@@ -412,12 +453,17 @@ fn execute_status(target: &Path, lang: Lang) -> i32 {
         println!("{}", m.identify_ok.replace("{}", &id.reasons.len().to_string()));
     });
     if let Some(v) = id.version {
-        println!("{}", m.identify_version.replace("{}", v));
+        println!("{}", m.identify_version.replace("{}", &v));
     }
     let state = state_of(&data);
     with_color(state_color(state), || {
         println!("{}", m.state.replace("{}", state_message(state, lang)));
     });
+    if state == PatchState::Restricted {
+        if let Some(notice) = update_notice(target, &data, m) {
+            println!("{}", notice);
+        }
+    }
     if state == PatchState::Unknown {
         return 1;
     }
@@ -440,15 +486,22 @@ fn execute_patch(target: &Path, lang: Lang) -> i32 {
     }
     println!("{}", m.target.replace("{}", &target.display().to_string()));
     if let Some(v) = id.version {
-        println!("{}", m.identify_version.replace("{}", v));
+        println!("{}", m.identify_version.replace("{}", &v));
     }
     let state = state_of(&data);
     with_color(state_color(state), || {
         println!("{}", m.state.replace("{}", state_message(state, lang)));
     });
-    if state == PatchState::Patched {
+    let gate_mode = is_gate_mode(&data);
+    if state == PatchState::Restricted && update_notice(target, &data, m).is_some() {
+        println!("{}", m.update_repatch);
+    }
+    if state == PatchState::Patched && !needs_repair(&data) {
         println!("{}", m.skip_patched);
-        run_ilpatch_if_present(target, &m);
+        if !gate_mode {
+            run_ilpatch_if_present(target, &m);
+        }
+        persist_patch_record(target, m);
         return 0;
     }
     let mut staged = data.clone();
@@ -456,11 +509,16 @@ fn execute_patch(target: &Path, lang: Lang) -> i32 {
         println!("{} {}", m.fail_tag, e.message(lang));
         return 1;
     }
-    match ensure_backup(target) {
+    let backup_result = if state == PatchState::Restricted {
+        write_backup(target, &data).map(Some)
+    } else {
+        ensure_backup(target)
+    };
+    match backup_result {
         Ok(Some(bak)) => println!("{}", m.backup_new.replace("{}", &bak.display().to_string())),
         Ok(None) => println!("{}", m.backup_keep),
         Err(e) => {
-            println!("{} {}", m.backup_fail, e.message(lang));
+            println!("{}", m.backup_fail.replace("{}", &e.message(lang)));
             return 1;
         }
     }
@@ -469,12 +527,15 @@ fn execute_patch(target: &Path, lang: Lang) -> i32 {
         return 1;
     }
     let reread = fs::read(target).unwrap_or_default();
-    if state_of(&reread) != PatchState::Patched {
+    if state_of(&reread) != PatchState::Patched || needs_repair(&reread) {
         println!("{}", m.verify_patch);
         return 1;
     }
     with_color(COLOR_OK, || println!("{}", m.patch_done));
-    run_ilpatch_if_present(target, &m);
+    if !gate_mode {
+        run_ilpatch_if_present(target, &m);
+    }
+    persist_patch_record(target, m);
     0
 }
 
@@ -551,7 +612,7 @@ fn execute_restore(target: &Path, lang: Lang) -> i32 {
     }
     println!("{}", m.target.replace("{}", &target.display().to_string()));
     if let Some(v) = id.version {
-        println!("{}", m.identify_version.replace("{}", v));
+        println!("{}", m.identify_version.replace("{}", &v));
     }
     let state = state_of(&data);
     with_color(state_color(state), || {
@@ -559,10 +620,12 @@ fn execute_restore(target: &Path, lang: Lang) -> i32 {
     });
     if state == PatchState::Restricted {
         println!("{}", m.skip_restricted);
+        let _ = clear_record(target);
         return 0;
     }
+    let backup = fs::read(backup_path(target)).ok();
     let mut staged = data.clone();
-    if let Err(e) = restore(&mut staged) {
+    if let Err(e) = restore_with_backup(&mut staged, backup.as_deref()) {
         println!("{} {}", m.fail_tag, e.message(lang));
         return 1;
     }
@@ -576,6 +639,7 @@ fn execute_restore(target: &Path, lang: Lang) -> i32 {
         return 1;
     }
     with_color(COLOR_OK, || println!("{}", m.restore_done));
+    let _ = clear_record(target);
     0
 }
 
@@ -617,7 +681,7 @@ fn render_menu(
             with_color(COLOR_OK, || {
                 println!("{}", m.identify_ok.replace("{}", &id.reasons.len().to_string()));
             });
-            if let Some(v) = id.version {
+            if let Some(ref v) = id.version {
                 println!("{}", m.identify_version.replace("{}", v));
             }
             if let Some(state) = state {
@@ -627,6 +691,13 @@ fn render_menu(
                 let backup = backup_path(target);
                 let backup_text = if backup.exists() { m.backup_yes } else { m.backup_no };
                 println!("{}", m.backup_state.replace("{}", backup_text));
+                if state == PatchState::Restricted {
+                    if let Ok(data) = fs::read(target) {
+                        if let Some(notice) = update_notice(target, &data, m) {
+                            with_color(COLOR_WARN, || println!("{}", notice));
+                        }
+                    }
+                }
                 with_color(
                     if state == PatchState::Patched { COLOR_OK } else { COLOR_WARN },
                     || {

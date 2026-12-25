@@ -159,42 +159,75 @@ impl CliImage {
         let gidx = if guid_wide { 4 } else { 2 };
         let bidx = if blob_wide { 4 } else { 2 };
 
+        const MAX_TABLES: usize = 0x2D;
+        let mut rows_by_table = [0u32; MAX_TABLES];
+        for (idx, &tag) in present.iter().enumerate() {
+            if (tag as usize) < MAX_TABLES {
+                rows_by_table[tag as usize] = rows[idx];
+            }
+        }
         let row_of = |tag: u8| -> Option<u32> {
-            present
-                .iter()
-                .position(|&t| t == tag)
-                .map(|i| rows[i])
+            if (tag as usize) < MAX_TABLES && rows_by_table[tag as usize] > 0 {
+                Some(rows_by_table[tag as usize])
+            } else {
+                None
+            }
         };
 
-        let simple = |tag: u8| -> u32 { row_of(tag).unwrap_or(0) };
-        let max_rows = |tags: &[u8]| -> u32 {
-            tags.iter().map(|&t| simple(t)).max().unwrap_or(0)
+        let simple = |tag: u8| -> u32 {
+            if (tag as usize) < MAX_TABLES {
+                rows_by_table[tag as usize]
+            } else {
+                0
+            }
         };
-        let coded = |tags: &[u8]| -> usize {
-            if max_rows(tags) > 0xFFFF {
+        // 简单索引超过 0xFFFF 行时用 4 字节；编码索引按 tag 位数决定阈值（2^(16-bits)）。
+        let coded = |tags: &[u8], bits: u32| -> usize {
+            let max = tags.iter().map(|&t| simple(t)).max().unwrap_or(0);
+            if max >= (1u32 << (16 - bits)) {
                 4
             } else {
                 2
             }
         };
-        let module_row = simple(0x00);
-        let _ = module_row;
         let typeref_rows = simple(0x01);
         let _ = typeref_rows;
         let typedef_rows_n = simple(0x02);
         let field_rows_n = simple(0x04);
         let method_rows_n = simple(0x06);
 
-        let resolution_scope_w = coded(&[0x00, 0x1A, 0x23, 0x01]);
-        let tdor_w = coded(&[0x02, 0x01, 0x1B]);
+        let resolution_scope_w = coded(&[0x00, 0x1A, 0x23, 0x01], 2);
+        let tdor_w = coded(&[0x02, 0x01, 0x1B], 2);
+        let mrp_w = coded(&[0x02, 0x01, 0x1A, 0x06, 0x1B], 3);
+        let has_constant_w = coded(&[0x04, 0x08, 0x17], 2);
+        let has_custom_attr_w = coded(
+            &[
+                0x06, 0x04, 0x01, 0x02, 0x08, 0x09, 0x0A, 0x00, 0x0E, 0x17, 0x14, 0x11, 0x1A, 0x1B,
+                0x20, 0x23, 0x26, 0x27, 0x28, 0x2A, 0x2C, 0x2B,
+            ],
+            5,
+        );
+        let has_field_marshal_w = coded(&[0x04, 0x08], 1);
+        let has_decl_security_w = coded(&[0x02, 0x06, 0x20], 2);
+        let member_forwarded_w = coded(&[0x04, 0x06], 1);
+        let implementation_w = coded(&[0x26, 0x23, 0x27], 2);
+        let custom_attr_type_w = coded(&[0x06, 0x0A], 3);
+        let has_semantics_w = coded(&[0x14, 0x17], 1);
+        let type_or_method_def_w = coded(&[0x02, 0x06], 1);
+        let method_def_or_ref_w = coded(&[0x06, 0x0A], 1);
         let field_w = if field_rows_n > 0xFFFF { 4 } else { 2 };
         let method_w = if method_rows_n > 0xFFFF { 4 } else { 2 };
         let param_w = if simple(0x08) > 0xFFFF { 4 } else { 2 };
+        let type_def_w = if typedef_rows_n > 0xFFFF { 4 } else { 2 };
+        let event_w = if simple(0x14) > 0xFFFF { 4 } else { 2 };
+        let property_w = if simple(0x17) > 0xFFFF { 4 } else { 2 };
+        let module_ref_w = if simple(0x1A) > 0xFFFF { 4 } else { 2 };
+        let assembly_ref_w = if simple(0x23) > 0xFFFF { 4 } else { 2 };
+        let generic_param_w = if simple(0x2A) > 0xFFFF { 4 } else { 2 };
 
-        let mut row_sizes: [usize; 0x0B] = [0; 0x0B];
-        for i in 0..0x0B {
-            let tag = i as u8;
-            if row_of(tag).is_none() {
+        let mut row_sizes = [0usize; MAX_TABLES];
+        for tag in 0..MAX_TABLES as u8 {
+            if simple(tag) == 0 {
                 continue;
             }
             row_sizes[tag as usize] = match tag {
@@ -207,30 +240,62 @@ impl CliImage {
                 0x06 => 4 + 2 + 2 + sidx + bidx + param_w,
                 0x07 => param_w,
                 0x08 => 2 + 2 + sidx,
-                0x09 => {
-                    let w = if typedef_rows_n > 0xFFFF { 4 } else { 2 };
-                    let i_w = coded(&[0x02, 0x01, 0x1B]);
-                    w + i_w
-                }
-                0x0A => {
-                    let mrp_w = coded(&[0x02, 0x01, 0x1A, 0x06, 0x1B]);
-                    mrp_w + sidx + bidx
-                }
+                0x09 => type_def_w + tdor_w,
+                0x0A => mrp_w + sidx + bidx,
+                0x0B => 2 + has_constant_w + bidx,
+                0x0C => has_custom_attr_w + custom_attr_type_w + bidx,
+                0x0D => has_field_marshal_w + bidx,
+                0x0E => 2 + has_decl_security_w + bidx,
+                0x0F => 2 + 4 + type_def_w,
+                0x10 => 4 + field_w,
+                0x11 => bidx,
+                0x12 => type_def_w + event_w,
+                0x13 => event_w,
+                0x14 => 2 + sidx + tdor_w,
+                0x15 => type_def_w + property_w,
+                0x16 => property_w,
+                0x17 => 2 + sidx + bidx,
+                0x18 => 2 + method_w + has_semantics_w,
+                0x19 => type_def_w + method_def_or_ref_w + method_def_or_ref_w,
+                0x1A => sidx,
+                0x1B => bidx,
+                0x1C => 2 + member_forwarded_w + sidx + module_ref_w,
+                0x1D => 4 + field_w,
+                0x1E => 4 + 4,
+                0x1F => 4,
+                0x20 => 4 + 2 + 2 + 2 + 2 + 4 + bidx + sidx * 2,
+                0x21 => 4,
+                0x22 => 4 + 4 + 4,
+                0x23 => 2 + 2 + 2 + 2 + 4 + bidx + sidx * 2 + bidx,
+                0x24 => 4 + assembly_ref_w,
+                0x25 => 4 + 4 + 4 + assembly_ref_w,
+                0x26 => 4 + sidx + bidx,
+                0x27 => 4 + 4 + sidx * 2 + implementation_w,
+                0x28 => 4 + 4 + sidx + implementation_w,
+                0x29 => type_def_w + type_def_w,
+                0x2A => 2 + 2 + type_or_method_def_w + sidx,
+                0x2B => method_def_or_ref_w + bidx,
+                0x2C => generic_param_w + tdor_w,
                 _ => 0,
             };
         }
         let mut base = q;
-        let mut table_off: [usize; 0x0B] = [0; 0x0B];
-        for i in 0..0x0B {
-            let tag = i as u8;
-            if row_of(tag).is_some() {
+        let mut table_off = [0usize; MAX_TABLES];
+        for tag in 0..MAX_TABLES as u8 {
+            if simple(tag) > 0 {
                 table_off[tag as usize] = base;
                 base += row_sizes[tag as usize] * simple(tag) as usize;
             }
         }
 
         let read_s = |idx: u32| -> String {
-            let p = strings_base + idx as usize;
+            if strings_base == 0 {
+                return String::new();
+            }
+            let p = match strings_base.checked_add(idx as usize) {
+                Some(v) if v < data.len() => v,
+                _ => return String::new(),
+            };
             let mut e = p;
             while e < data.len() && data[e] != 0 {
                 e += 1;
@@ -485,12 +550,63 @@ impl CliImage {
 
     pub fn find_memberref_token(&self, type_name: &str, member: &str) -> Option<u32> {
         for (i, (ctag, crid, name)) in self.memberrefs.iter().enumerate() {
-            if name != member || *ctag != 1 {
+            if name != member || *ctag != 1 || *crid == 0 {
                 continue;
             }
-            let tr = self.typerefs.get(*crid as usize - 1)?;
+            let tr = match self.typerefs.get(*crid as usize - 1) {
+                Some(t) => t,
+                None => continue,
+            };
             if tr == type_name {
                 return Some(0x0A00_0000 | (i as u32 + 1));
+            }
+        }
+        None
+    }
+
+    /// 任意类型中按方法名查找（仅限给定命名空间）。
+    pub fn find_method_any(&self, namespace: &str, method: &str) -> Option<(u32, u32)> {
+        for t in &self.typedefs {
+            if t.namespace != namespace {
+                continue;
+            }
+            for rid in t.method_start..t.method_end {
+                if let Some(m) = self.methods.get(rid.saturating_sub(1) as usize) {
+                    if m.name == method {
+                        return Some((rid, m.rva));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn method_row(&self, rid: u32) -> Option<&MethodRow> {
+        if rid == 0 {
+            None
+        } else {
+            self.methods.get((rid - 1) as usize)
+        }
+    }
+
+    /// 方法所在类型（类型链 start/end 命中）。
+    pub fn type_of_method(&self, rid: u32) -> Option<&TypeDefRow> {
+        self.typedefs
+            .iter()
+            .find(|t| rid >= t.method_start && rid < t.method_end)
+    }
+
+    pub fn find_field_token_contains(
+        &self,
+        namespace: &str,
+        type_name: &str,
+        substr: &str,
+    ) -> Option<u32> {
+        let (_, t) = self.find_type(namespace, type_name)?;
+        for rid in t.field_start..t.field_end {
+            let f = self.fields.get(rid.saturating_sub(1) as usize)?;
+            if f.name.contains(substr) {
+                return Some(0x0400_0000 | rid);
             }
         }
         None

@@ -3,9 +3,12 @@
 ## 重要公告（必读）
 
 - 本工具只改写 `Plain Craft Launcher 2.exe` 内的 IL 字节，不改动 PCL 其他文件
-- **版本自适应**：工具解析 PCL 的 .NET 元数据并按「类型名 + 方法名 + IL 结构」定位修改点，不依赖版本号、文件哈希或具体令牌值。2.99.0.1 之后的版本只要官方未改动相关方法的实现结构，即可直接使用
-- 适配 PCL 2.99.0.0 及以上版本：2.99.0.0 恢复版本列表加载器（1 处）；2.99.0.1 起额外恢复全部下载入口（7 处）
-- 首次修改前会自动在 PCL 同目录生成 `Plain Craft Launcher 2.exe.bak` 备份，已有备份时不覆盖，可用 `restore` 一键还原
+- **版本自适应**：工具解析 PCL 的 .NET 元数据并按「类型名 + 方法名 + IL 结构」定位修改点，不依赖版本号、文件哈希或固定偏移；`status` 显示的适配版本附带 PE 文件版本（如 `2.99.1.0+ (file 2.99.2.0)`）仅作参考，判定始终以二进制内容为准
+- 适配 PCL 2.99.0.0 及以上版本：2.99.0.0 恢复版本列表加载器并修复整合包安装流程（1 处 + `ilpatch`）；2.99.0.1 额外恢复全部下载入口（共 8 处，含整合包安装流程）；2.99.1.0 起官方改为统一门控 `ModSecret.get_HasDeveloperKey`，本工具自动识别并只补该门控（1 处），覆盖 2.99.1.0 / 2.99.1.1 / 2.99.2.0 及以后沿用该门控的版本
+- 2.99.1.0+ 门控模式按「类型名+方法名」优先、同名方法、`LoaderInit` 调用点启发式逐级定位门控，不依赖版本号、文件哈希或固定偏移，后续版本只要门控方法仍在即可复用
+- 若旧版 0.2.0 工具曾在 2.99.1.0+ 上打过补丁（导致界面报「指定的 Visual 已经是另一个 Visual 的子级」），新版 `patch` 会自动清理旧痕迹并切换为门控模式
+- 修改前会自动在 PCL 同目录生成 `Plain Craft Launcher 2.exe.bak` 备份；目标为原版状态时会刷新为当前版本的原版备份，否则保留已有备份。备份与目标 PE 文件版本一致时，`restore` 直接整体回写原版（可无损撤销 `ilpatch` 的改动），否则逐点还原
+- **更新检测**：每次成功打补丁（含已是补丁状态的跳过路径）后会在同目录写入 `Plain Craft Launcher 2.exe.patch.json` 补丁记录（补丁后文件 SHA-256、模式、PE 版本、时间、原版哈希）；PCL 官方更新替换 exe 后，`status` 与交互菜单会提示「检测到 PCL 已更新或文件已变化（与上次打补丁时不同），请重新运行 patch」，`patch` 会提示并重新打补丁。没有补丁记录时（旧版工具用户），会退回比较 `.bak` 与当前文件的 PE 文件版本，不同则提示可能已更新；`restore` 成功后记录会自动删除
 - 特征不匹配时工具会拒绝修改并保留原文件，不会造成损坏
 - 低于 2.99.0.0 的版本本就没有下载限制，无需使用本工具
 - 请在 PCL 完全退出后执行，文件被占用时无法写入
@@ -17,8 +20,9 @@ PCL2 为遵守相关法律法规移除了「下载原版游戏」功能，两个
 
 | 版本 | 官方手法 | 本工具恢复内容 |
 |------|----------|----------------|
-| 2.99.0.0 | 编译期常量折叠：下载页的版本列表加载器被替换为固定抛出限制提示的加载器 | 还原该调用为真正的版本列表加载器（1 处） |
-| 2.99.0.1 | 在上述基础上进一步删除全部下载入口（官方更新日志：「删除：MC 下载功能相关入口」），并在「社区资源」标题上加了隐藏逻辑 | 恢复下载页「原版游戏」入口与「社区资源」标题、版本列表加载器、启动页「下载游戏」按钮、实例列表「整合包安装」入口等全部 8 处 |
+| 2.99.0.0 | 编译期常量折叠：下载页的版本列表加载器被替换为固定抛出限制提示的加载器；整合包安装方法直接抛出限制异常 | 还原该调用为真正的版本列表加载器（1 处）；`ilpatch` 克隆恢复 `ModModpack.ModpackInstall` 两个重载的完整实现 |
+| 2.99.0.1 | 在上述基础上进一步删除全部下载入口（官方更新日志：「删除：MC 下载功能相关入口」），并在「社区资源」标题上加了隐藏逻辑 | 恢复下载页「原版游戏」入口与「社区资源」标题、版本列表加载器、启动页「下载游戏」按钮、实例列表「整合包安装」入口等全部 8 处（含 `ilpatch`） |
+| 2.99.1.0+ | 下载限制统一由 `ModSecret.get_HasDeveloperKey()` 门控（未授权时显示限制提示/关闭下载），下载页等 UI 入口默认可见；2.99.1.0、2.99.1.1、2.99.2.0 均为该形态 | 让门控方法恒返回 true（`ldc.i4.1; ret`），原版方法字节可由 `.bak` 或元数据重建无损还原 |
 
 ## 使用方法
 
@@ -56,7 +60,19 @@ PCL2 为遵守相关法律法规移除了「下载原版游戏」功能，两个
 | 7 | `PageSelectLeft.McFolderListUI` | 实例列表的「整合包安装」按钮整句 `PanList.Children.Add` 被删除（22 字节） | 等长借用紧随其后的间隔元素 Add 槽位改放该按钮；被删指令的令牌以跳板形式嵌入 nop 区供无损还原 |
 | 8 | `PageDownloadResourceDetail.InstallOrSave_Click` | 整合包安装流程被官方摘除，版本行点击无处理入口 | 版本行点击按 `ResourceVersion.ResourceType` 分流：整合包（=2）走下载并安装整合包，Mod / 数据包 / 资源包 / 光影包走 `Save_Click` 下载资源文件；「另存为」按钮始终为 `Save_Click` |
 
-所有修改均为等长 IL 替换，不改变文件大小与后续所有偏移。修改点是 IL 而非机器码。
+以上 1–8 的适用范围：2.99.0.1 全部；2.99.0.0 只有 1 和 8（8 由 `ilpatch` 完成）；2.99.1.0+ 不使用这些点，改为下节的门控模式。
+
+所有下载入口与门控的 Rust 补丁均为等长 IL 替换，不改变文件大小与后续所有偏移。修改点是 IL 而非机器码。补丁点 8 的 `ilpatch` 会克隆/新增方法并重建元数据，文件大小可能变化（例如 2.99.0.0：5980160 → 5976064 字节），此时请用 `.bak` 整体还原原版。
+
+## 2.99.1.0+ 门控模式（1 处）
+
+2.99.1.0 起官方不再隐藏 UI 入口，而是用 `PCL.ModSecret.get_HasDeveloperKey()` 统一门控：`PageDownloadInstall.LoaderInit`、`ModModpack.ModpackInstall`（两个重载）、`PageDownloadModify.LoadInstanceFinished`、`PageDownloadResourceDetail.InitializeStackResourceVersions` 等都检查它。因此旧版 7 个 UI 补丁点在该版本上不再需要，本工具改为只把该方法开头 2 字节改写为 `ldc.i4.1; ret`（`17 2A`）：
+
+- 定位顺序：`PCL.ModSecret.get_HasDeveloperKey`（类型名+方法名）→ 任意类型的 `get_HasDeveloperKey` → 在 `PageDownloadInstall.LoaderInit` 的限制文案前启发式查找 `call get_*` 后紧跟条件分支
+- 旧补丁痕迹：门控模式下旧点全部不参与判定；若检测到旧 `LoaderInit` 48 字节跳转块或旧整合包按钮误改块（0.2.0 工具在 2.99.1.0+ 上的误判，会导致重复 `Add` 触发「指定的 Visual 已经是另一个 Visual 的子级」运行时异常），`patch` 会先无损还原它们再写门控
+- 还原：优先用 `.bak` 中同一方法的原字节整体还原（校验首 2 字节之外一致）；无备份时按门控方法所属类型的 `$Init` 静态字段 token 与保留字节匹配重建首条 `ldsfld` 指令
+- `status` 会显示「适配版本: 2.99.1.0+ (file x.y.z.w)」，门控模式下不会再运行旧版 `ilpatch` 组件
+- 更新检测：`patch` 成功后生成的 `.patch.json` 记录当前 exe 的 SHA-256；PCL 官方更新后新 exe 哈希不同，`status`/菜单提示重新运行 `patch`，`patch` 在重新打补丁前也会给出提示。没有记录时按 `.bak` 与当前文件的版本差异判断
 
 ## 整合包安装流程的适用范围
 
@@ -68,6 +84,12 @@ PCL2 为遵守相关法律法规移除了「下载原版游戏」功能，两个
 
 由 0.2.0 旧版工具打过的文件（LoaderInit 处为 43 个 `00` 的旧形态）功能不受影响，但无法无损还原，`restore` 时会提示改用 `.bak` 备份或重装官方原版
 
+2.99.1.0+ 门控模式的 2 字节修改（`7E <t0>` → `17 2A`）在还原时优先从 `.bak` 取回同一方法的原始字节；没有备份时用方法体其余保留字节（`<t1> <t2> <t3>` 与 `ldc.i4.0...`）匹配门控类型中 `$Init` 结尾的静态字段 token 重建 `ldsfld`，同样可逐字节恢复官方原版
+
+`.bak` 备份与目标 PE 文件版本一致且处于原版状态时，`restore` 直接整体回写备份：可无损撤销 `ilpatch` 对方法、元数据与文件布局的改动（逐点还原无法还原已删除的限制提示字符串，因此必须整体回写）。备份版本不一致时会被忽略并走逐点还原
+
+`.patch.json` 补丁记录只用于更新检测，不参与还原：`restore` 成功后记录会被删除，因此还原后不会误报「需要重新打补丁」
+
 ## 手动补丁指南（不使用本工具）
 
 面向希望理解或手动完成修改的专业人士。工具按结构定位，手动操作建议用 dnSpy 等 IL 编辑器：
@@ -78,12 +100,15 @@ PCL2 为遵守相关法律法规移除了「下载原版游戏」功能，两个
 
 | 版本 | 修改点 | 修改内容 |
 |------|--------|----------|
-| 全部 2.99.0.0+ | `PageDownloadInstall.LoaderInit` | 方法体中 `ldstr ...; ldsfld ...; brfalse.s; ldsfld; br.s; ldsfld; ldtoken; newobj; dup; stsfld; ldnull; ldc.i4.2; newobj` 的 48 字节块整体替换为 `ldsfld <ModDownload.DlClientListLoader 的字段令牌>` 后跟 43 个 `nop` |
-| 2.99.0.1+ | `PageDownloadLeft..ctor` | `ItemInstall`/`LabResource` 的 `ldc.i4.2`（Collapsed）改为 `ldc.i4.0`（Visible）；第二处 `ldc.i4.2; stfld PageID` 改为 `ldc.i4.0`（Default）；`callvirt get_ItemMod` 改为 `callvirt get_ItemInstall` |
-| 2.99.0.1+ | `PageLaunchLeft.RefreshButtonsUI` | `callvirt get_McInstanceSelected; brtrue.s +4;` 之后的 `ldc.i4.1` 改为 `ldc.i4.2` |
-| 2.99.0.1+ | `PageInstanceModDisabled.BtnDownload_Loaded` | 方法体开头的 `ldc.i4.2; stloc.0` 改为 `ldc.i4.0; stloc.0` |
-| 2.99.0.1+ | `PageResource.set_PageType` | `pop; pop` 之后的 `ldc.i4.2` 改为 `ldc.i4.0` |
-| 2.99.0.1+ | `PageSelectRight.McInstanceListUI` | 两处 `callvirt get_BtnEmptyDownload` 之后的 `ldc.i4.2` 均改为 `ldc.i4.0` |
+| 2.99.0.0 / 2.99.0.1 | `PageDownloadInstall.LoaderInit` | 方法体中 `ldstr ...; ldsfld ...; brfalse.s; ldsfld; br.s; ldsfld; ldtoken; newobj; dup; stsfld; ldnull; ldc.i4.2; newobj` 的 48 字节块整体替换为 `ldsfld <ModDownload.DlClientListLoader 的字段令牌>` 后跟 43 个 `nop` |
+| 2.99.0.1 | `PageDownloadLeft..ctor` | `ItemInstall`/`LabResource` 的 `ldc.i4.2`（Collapsed）改为 `ldc.i4.0`（Visible）；第二处 `ldc.i4.2; stfld PageID` 改为 `ldc.i4.0`（Default）；`callvirt get_ItemMod` 改为 `callvirt get_ItemInstall` |
+| 2.99.0.1 | `PageLaunchLeft.RefreshButtonsUI` | `callvirt get_McInstanceSelected; brtrue.s +4;` 之后的 `ldc.i4.1` 改为 `ldc.i4.2` |
+| 2.99.0.1 | `PageInstanceModDisabled.BtnDownload_Loaded` | 方法体开头的 `ldc.i4.2; stloc.0` 改为 `ldc.i4.0; stloc.0` |
+| 2.99.0.1 | `PageResource.set_PageType` | `pop; pop` 之后的 `ldc.i4.2` 改为 `ldc.i4.0` |
+| 2.99.0.1 | `PageSelectRight.McInstanceListUI` | 两处 `callvirt get_BtnEmptyDownload` 之后的 `ldc.i4.2` 均改为 `ldc.i4.0` |
+| 2.99.1.0+ | `ModSecret.get_HasDeveloperKey` | 方法体前 2 字节改为 `17 2A`（`ldc.i4.1; ret`），其余字节保持不变 |
+
+整合包安装流程（补丁点 8）涉及方法克隆与元数据重建，不适合手动逐字节修改，请使用本工具内置的 `ilpatch` 组件完成。
 
 4. 保存模块，启动 PCL 验证：「下载 → 原版游戏」入口恢复，版本列表正常加载
 5. 还原：用备份覆盖回去
